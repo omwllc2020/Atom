@@ -23,13 +23,25 @@ import sys
 import io
 import traceback
 
+from plugin_system import PluginManager
+# Import modular tools for agent/task use
+from backend.tools import (
+    read_file, write_file, list_files, search_code,
+    run_command, git_status, git_diff, git_commit
+)
+
 ROOT_DIR = Path(__file__).parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.append(str(ROOT_DIR))
+
+from atom_platform.api import create_dev_router, create_legacy_task_router, _get_orchestrator
+
 load_dotenv(ROOT_DIR / '.env')
 
 # MongoDB connection
-mongo_url = os.environ['MONGO_URL']
+mongo_url = os.getenv("MONGO_URL", "mongodb://localhost:27017/atom")
 client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+db = client[os.getenv("DB_NAME", "atom")]
 
 # JWT settings
 JWT_SECRET = os.environ.get('JWT_SECRET', 'fallback_secret')
@@ -295,8 +307,63 @@ CREDIT_COSTS = {
     "site_clone": 1.0
 }
 
+# --- in-memory task queue and worker state (for asynchronous processing) ---
+# list of session IDs waiting to be executed
+TASK_QUEUE: list[str] = []
+# track workers and what they're doing
+WORKER_STATE: dict = {"workers": {}}
+
+async def _worker_loop(name: str, orchestrator):
+    """Continuously pull session IDs from TASK_QUEUE and execute them."""
+    WORKER_STATE["workers"][name] = {"status": "idle", "current_task": None}
+    while True:
+        if TASK_QUEUE:
+            session_id = TASK_QUEUE.pop(0)
+            WORKER_STATE["workers"][name]["status"] = "busy"
+            WORKER_STATE["workers"][name]["current_task"] = session_id
+            try:
+                await orchestrator.execute_task_plan(session_id)
+            except Exception as exc:
+                # append an event to the session so status can be inspected
+                try:
+                    from atom_platform.models import SessionEvent
+                    sess = await orchestrator.get_session(session_id)
+                    if sess:
+                        sess.events.append(SessionEvent(type="worker_error", payload={"error": str(exc)}))
+                        await orchestrator.memory.save_session(sess)
+                except Exception:
+                    pass
+            WORKER_STATE["workers"][name]["status"] = "idle"
+            WORKER_STATE["workers"][name]["current_task"] = None
+        else:
+            await asyncio.sleep(0.5)
+
+
+def enqueue_session(session_id: str):
+    if session_id not in TASK_QUEUE:
+        TASK_QUEUE.append(session_id)
+
+
+def get_queue_state():
+    return list(TASK_QUEUE)
+
+
+def get_workers_status():
+    return {w: dict(info) for w, info in WORKER_STATE["workers"].items()}
+
+
+def _start_workers(app):
+    # ensure orchestrator available and start at least one worker
+    orchestrator = _get_orchestrator(DEV_WORKSPACE_DIR)
+    asyncio.create_task(_worker_loop("primary", orchestrator))
+
 # Create the main app
 app = FastAPI(title="ATOM AI Platform", version="2.0.0")
+
+# register startup event (worker kickoff)
+@app.on_event("startup")
+async def startup_event():
+    _start_workers(app)
 api_router = APIRouter(prefix="/api")
 security = HTTPBearer()
 
@@ -312,12 +379,23 @@ UPLOADS_DIR.mkdir(exist_ok=True)
 PROJECTS_DIR = ROOT_DIR / "projects"
 PROJECTS_DIR.mkdir(exist_ok=True)
 
+# Development workspace directory for AI app-building workflows
+DEV_WORKSPACE_DIR = ROOT_DIR / "dev_workspace"
+DEV_WORKSPACE_DIR.mkdir(exist_ok=True)
+
+# Plugins directory (repo-level /plugins)
+PLUGINS_DIR = ROOT_DIR.parent / "plugins"
+PLUGINS_DIR.mkdir(exist_ok=True)
+
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
+
+# Plugin manager
+PLUGIN_MANAGER = PluginManager(plugins_dir=PLUGINS_DIR, logger=logger)
 
 # ==================== MODELS ====================
 
@@ -756,6 +834,20 @@ async def get_agents():
             for mode_id, config in MODE_CONFIGS.items()
         ]
     }
+
+@api_router.get("/plugins")
+async def list_plugins(current_user: dict = Depends(get_current_user)):
+    """List loaded backend plugins"""
+    return {
+        "plugins_dir": str(PLUGINS_DIR),
+        "plugins": PLUGIN_MANAGER.list_plugins()
+    }
+
+@api_router.post("/plugins/reload")
+async def reload_plugins(admin: dict = Depends(require_admin)):
+    """Reload plugins from /plugins (admin only)"""
+    result = PLUGIN_MANAGER.reload_plugins()
+    return result
 
 # ==================== USER PROFILE & USAGE ====================
 
@@ -1734,8 +1826,27 @@ ULTRA THINKING MODE ACTIVATED:
 @api_router.post("/chat", response_model=ChatResponse)
 async def chat_with_ai(request: ChatRequest, current_user: dict = Depends(get_current_user)):
     from emergentintegrations.llm.chat import LlmChat, UserMessage
-    
-    conversation_id = request.conversation_id or str(uuid.uuid4())
+
+    chat_payload = {
+        "message": request.message,
+        "conversation_id": request.conversation_id,
+        "context": request.context,
+        "project_id": request.project_id,
+        "auto_fix": request.auto_fix,
+        "agent": request.agent or "nova",
+        "mode": request.mode or "e1",
+        "ultra_thinking": request.ultra_thinking,
+        "user": current_user,
+    }
+    chat_payload = await PLUGIN_MANAGER.run_hook("before_chat", chat_payload)
+
+    message_text = chat_payload.get("message", request.message)
+    agent_id = chat_payload.get("agent", request.agent or "nova")
+    mode_id = chat_payload.get("mode", request.mode or "e1")
+    ultra_thinking = bool(chat_payload.get("ultra_thinking", request.ultra_thinking))
+    context_text = chat_payload.get("context", request.context)
+    conversation_id = chat_payload.get("conversation_id") or request.conversation_id or str(uuid.uuid4())
+
     message_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc).isoformat()
     
@@ -1751,25 +1862,24 @@ async def chat_with_ai(request: ChatRequest, current_user: dict = Depends(get_cu
         conversation = {
             "id": conversation_id,
             "user_id": current_user["id"],
-            "title": request.message[:50] + "..." if len(request.message) > 50 else request.message,
+            "title": message_text[:50] + "..." if len(message_text) > 50 else message_text,
             "messages": [],
-            "agent": request.agent,
-            "mode": request.mode,
+            "agent": agent_id,
+            "mode": mode_id,
             "created_at": now,
             "updated_at": now
         }
     
     # Build dynamic system prompt based on agent, mode, and settings
     system_message = build_agent_system_prompt(
-        agent=request.agent or "nova",
-        mode=request.mode or "e1",
-        ultra_thinking=request.ultra_thinking,
-        context=request.context
+        agent=agent_id,
+        mode=mode_id,
+        ultra_thinking=ultra_thinking,
+        context=context_text
     )
     
     # Get agent config for session naming
-    agent_config = AGENT_CONFIGS.get(request.agent or "nova", AGENT_CONFIGS["nova"])
-    mode_config = MODE_CONFIGS.get(request.mode or "e1", MODE_CONFIGS["e1"])
+    agent_config = AGENT_CONFIGS.get(agent_id, AGENT_CONFIGS["nova"])
     
     chat = LlmChat(
         api_key=EMERGENT_LLM_KEY,
@@ -1778,8 +1888,22 @@ async def chat_with_ai(request: ChatRequest, current_user: dict = Depends(get_cu
     )
     chat.with_model("openai", "gpt-5.2")
     
-    user_msg = UserMessage(text=request.message)
+    user_msg = UserMessage(text=message_text)
     response = await chat.send_message(user_msg)
+
+    post_chat_payload = await PLUGIN_MANAGER.run_hook(
+        "after_chat",
+        {
+            "response": response,
+            "message": message_text,
+            "conversation_id": conversation_id,
+            "agent": agent_id,
+            "mode": mode_id,
+            "ultra_thinking": ultra_thinking,
+            "user": current_user,
+        },
+    )
+    response = post_chat_payload.get("response", response)
     
     # Extract code blocks
     code_blocks = []
@@ -1795,19 +1919,19 @@ async def chat_with_ai(request: ChatRequest, current_user: dict = Depends(get_cu
     # Store messages with agent/mode metadata
     conversation["messages"].append({
         "role": "user",
-        "content": request.message,
+        "content": message_text,
         "timestamp": now
     })
     conversation["messages"].append({
         "role": "assistant", 
         "content": response,
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "agent": request.agent,
-        "mode": request.mode
+        "agent": agent_id,
+        "mode": mode_id
     })
     conversation["updated_at"] = datetime.now(timezone.utc).isoformat()
-    conversation["agent"] = request.agent
-    conversation["mode"] = request.mode
+    conversation["agent"] = agent_id
+    conversation["mode"] = mode_id
     
     await db.conversations.update_one(
         {"id": conversation_id},
@@ -1817,7 +1941,7 @@ async def chat_with_ai(request: ChatRequest, current_user: dict = Depends(get_cu
     
     # Deduct credits for non-super-admin users
     credits_used = CREDIT_COSTS["chat_message"]
-    if request.ultra_thinking:
+    if ultra_thinking:
         credits_used += CREDIT_COSTS["chat_ultra_thinking"]
     
     if not current_user.get("is_super_admin", False):
@@ -1830,11 +1954,11 @@ async def chat_with_ai(request: ChatRequest, current_user: dict = Depends(get_cu
     await log_usage(
         user_id=current_user["id"],
         action="chat_message",
-        agent=request.agent,
-        mode=request.mode,
+        agent=agent_id,
+        mode=mode_id,
         credits_used=credits_used,
         success=True,
-        metadata={"ultra_thinking": request.ultra_thinking, "conversation_id": conversation_id}
+        metadata={"ultra_thinking": ultra_thinking, "conversation_id": conversation_id}
     )
     
     return ChatResponse(
@@ -2387,6 +2511,25 @@ async def get_user_clones(current_user: dict = Depends(get_current_user)):
         clone["preview_url"] = f"/api/clone/preview/{clone['id']}"
     return clones
 
+# --- task queue API ---
+@api_router.post("/tasks/{task_id}/enqueue")
+async def enqueue_task(task_id: str):
+    # ensure the session exists before enqueueing
+    orchestrator = _get_orchestrator(DEV_WORKSPACE_DIR)
+    session = await orchestrator.get_session(task_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Task not found")
+    enqueue_session(task_id)
+    return {"status": "enqueued", "task_id": task_id}
+
+@api_router.get("/queue")
+async def read_queue():
+    return {"queue": get_queue_state()}
+
+@api_router.get("/workers/status")
+async def workers_status():
+    return {"workers": get_workers_status()}
+
 # ==================== STATUS ====================
 
 @api_router.get("/")
@@ -2397,8 +2540,13 @@ async def root():
 async def health_check():
     return {"status": "healthy"}
 
+# Load plugins once during module initialization so they are available immediately.
+PLUGIN_MANAGER.load_plugins(router=api_router)
+
 # Include the router
 app.include_router(api_router)
+app.include_router(create_dev_router(workspace_root=DEV_WORKSPACE_DIR))
+app.include_router(create_legacy_task_router(workspace_root=DEV_WORKSPACE_DIR))
 
 app.add_middleware(
     CORSMiddleware,
@@ -2408,6 +2556,18 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+@app.on_event("startup")
+async def startup_event():
+    await PLUGIN_MANAGER.run_hook("on_startup", {"app": app, "router": api_router})
+
 @app.on_event("shutdown")
 async def shutdown_db_client():
+    await PLUGIN_MANAGER.run_hook("on_shutdown", {"app": app, "router": api_router})
     client.close()
+@app.get("/")
+def root():
+    return {"status": "ok", "message": "Atom backend is running"}
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "service": "atom-backend"}

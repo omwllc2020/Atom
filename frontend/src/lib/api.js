@@ -280,4 +280,28 @@ export const getAdminUsage = async (days = 30) => {
   return response.data;
 };
 
+// Atom Dev Task APIs
+export const submitDevTask = async (title) => {
+  const response = await axios.post(`${API}/dev/tasks/submit`, { title });
+  return response.data;
+};
+
+export const generateDevTaskPlan = async (sessionId, prompt) => {
+  const response = await axios.post(`${API}/dev/plan`, {
+    session_id: sessionId,
+    prompt,
+  });
+  return response.data;
+};
+
+export const executeDevTask = async (sessionId, command = "echo 'Executing task step'") => {
+  const response = await axios.post(`${API}/dev/tasks/${sessionId}/execute`, { command });
+  return response.data;
+};
+
+export const getDevTaskStatus = async (sessionId) => {
+  const response = await axios.get(`${API}/dev/tasks/${sessionId}/status`);
+  return response.data;
+};
+
 export { API, BACKEND_URL };

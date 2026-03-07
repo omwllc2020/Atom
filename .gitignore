@@ -9,3 +9,4 @@ dist
 .DS_Store
 atom-project-backup.tar.gz
 project.zip
+node_modules
