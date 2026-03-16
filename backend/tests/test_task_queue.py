@@ -1,6 +1,7 @@
 import asyncio
 import pytest
 from fastapi.testclient import TestClient
+from unittest.mock import patch
 
 import sys
 import os
@@ -23,8 +24,39 @@ app = server.app
 
 @pytest.fixture(scope="module")
 def client():
-    with TestClient(app) as c:
-        yield c
+    orchestrator = server._get_orchestrator(server.DEV_WORKSPACE_DIR)
+
+    async def _fast_generate_plan(session_id: str, prompt: str, mode: str = None):
+        from atom_platform.models import DevelopmentPlan, PlanTask
+
+        session = await orchestrator.get_session(session_id)
+        if not session:
+            raise ValueError("Session not found")
+        plan = DevelopmentPlan(
+            session_id=session_id,
+            prompt=prompt,
+            tasks=[
+                PlanTask(
+                    title="Queue test stub step",
+                    description="Stubbed plan step for queue flow",
+                    mode=mode or "safe-auto",
+                )
+            ],
+        )
+        session.latest_plan = plan
+        await orchestrator.memory.save_session(session)
+        await orchestrator.memory.append_event(session_id, "plan_generated", {"task_count": 1})
+        return plan
+
+    async def _fast_execute_task_plan(session_id: str, max_retries: int = 3):
+        await orchestrator.memory.append_event(session_id, "task_status", {"status": "completed"})
+        return {"status": "completed", "session_id": session_id}
+
+    with patch.object(orchestrator, "generate_plan", new=_fast_generate_plan), patch.object(
+        orchestrator, "execute_task_plan", new=_fast_execute_task_plan
+    ):
+        with TestClient(app) as c:
+            yield c
 
 
 def test_enqueue_and_process_tasks(client):

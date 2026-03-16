@@ -16,7 +16,8 @@ import requests
 import os
 import time
 
-BASE_URL = os.environ.get('REACT_APP_BACKEND_URL', 'https://nano-dev-creator.preview.emergentagent.com').rstrip('/')
+# Use local TestClient when no live server URL is configured
+BASE_URL = os.environ.get('REACT_APP_BACKEND_URL', '').rstrip('/')
 API_URL = f"{BASE_URL}/api"
 
 # Test credentials
@@ -31,11 +32,13 @@ REGULAR_USER_CREDS = {
 
 
 @pytest.fixture(scope="module")
-def api_client():
-    """Shared requests session"""
-    session = requests.Session()
-    session.headers.update({"Content-Type": "application/json"})
-    return session
+def api_client(local_api_client):
+    """Shared client – uses in-process TestClient when no live server URL is set."""
+    if BASE_URL:
+        session = requests.Session()
+        session.headers.update({"Content-Type": "application/json"})
+        return session
+    return local_api_client
 
 
 @pytest.fixture(scope="module")
