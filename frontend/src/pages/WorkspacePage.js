@@ -60,7 +60,8 @@ import {
   Coins,
   User,
   CreditCard,
-  Bell
+  Bell,
+  ListTodo
 } from 'lucide-react';
 import {
   sendChatMessage,
@@ -87,6 +88,10 @@ import {
   createSubscriptionCheckout,
   createCreditsCheckout,
   getCheckoutStatus,
+  submitDevTask,
+  generateDevTaskPlan,
+  executeDevTask,
+  getDevTaskStatus,
   BACKEND_URL
 } from '../lib/api';
 
@@ -368,6 +373,7 @@ const WorkspaceHeader = ({ user, credits, isSuperAdmin, selectedMode, selectedAg
 const MobileNav = ({ activeTab, setActiveTab }) => {
   const tabs = [
     { id: 'chat', icon: MessageSquare, label: 'Chat' },
+    { id: 'tasks', icon: ListTodo, label: 'Tasks' },
     { id: 'ide', icon: Code2, label: 'IDE' },
     { id: 'video', icon: Video, label: 'Video' },
     { id: 'image', icon: ImageIcon, label: 'Image' },
@@ -401,6 +407,7 @@ const Sidebar = ({ activeTab, setActiveTab }) => {
 
   const tabs = [
     { id: 'chat', icon: MessageSquare, label: 'AI Chat' },
+    { id: 'tasks', icon: ListTodo, label: 'Tasks' },
     { id: 'ide', icon: Code2, label: 'IDE' },
     { id: 'video', icon: Video, label: 'Video' },
     { id: 'image', icon: ImageIcon, label: 'Image' },
@@ -460,9 +467,22 @@ const IDEPanel = () => {
   const [showNewProject, setShowNewProject] = useState(false);
   const [autoFixEnabled, setAutoFixEnabled] = useState(true);
 
+  const loadProjects = useCallback(async () => {
+    try {
+      const data = await getProjects();
+      setProjects(data);
+      if (data.length > 0) {
+        setCurrentProject((prevProject) => prevProject || data[0]);
+        setCurrentFile((prevFile) => prevFile || data[0].files[0]?.name || null);
+      }
+    } catch (error) {
+      console.error('Failed to load projects:', error);
+    }
+  }, []);
+
   useEffect(() => {
     loadProjects();
-  }, []);
+  }, [loadProjects]);
 
   useEffect(() => {
     if (currentFile && currentProject) {
@@ -472,21 +492,6 @@ const IDEPanel = () => {
       }
     }
   }, [currentFile, currentProject]);
-
-  const loadProjects = async () => {
-    try {
-      const data = await getProjects();
-      setProjects(data);
-      if (data.length > 0 && !currentProject) {
-        setCurrentProject(data[0]);
-        if (data[0].files.length > 0) {
-          setCurrentFile(data[0].files[0].name);
-        }
-      }
-    } catch (error) {
-      console.error('Failed to load projects:', error);
-    }
-  };
 
   const handleCreateProject = async () => {
     if (!newProjectName.trim()) return;
@@ -1416,6 +1421,120 @@ const ClonePanel = () => {
   );
 };
 
+// Task Panel (Atom dev workflow)
+const TaskPanel = () => {
+  const [prompt, setPrompt] = useState('');
+  const [taskId, setTaskId] = useState(null);
+  const [statusData, setStatusData] = useState(null);
+  const [creating, setCreating] = useState(false);
+  const [executing, setExecuting] = useState(false);
+
+  const loadStatus = useCallback(async (id) => {
+    if (!id) return;
+    try {
+      const status = await getDevTaskStatus(id);
+      setStatusData(status);
+    } catch (error) {
+      console.error('Failed to load task status:', error);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!taskId) return;
+    loadStatus(taskId);
+    const interval = setInterval(() => loadStatus(taskId), 3000);
+    return () => clearInterval(interval);
+  }, [taskId, loadStatus]);
+
+  const handleCreateTask = async () => {
+    if (!prompt.trim()) {
+      toast.error('Enter a task prompt');
+      return;
+    }
+    setCreating(true);
+    try {
+      const submitted = await submitDevTask(prompt.trim());
+      const id = submitted.session_id;
+      await generateDevTaskPlan(id, prompt.trim());
+      setTaskId(id);
+      await loadStatus(id);
+      toast.success('Task created');
+    } catch (error) {
+      toast.error(error.response?.data?.detail || 'Failed to create task');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleExecuteTask = async () => {
+    if (!taskId) {
+      toast.error('Create a task first');
+      return;
+    }
+    setExecuting(true);
+    try {
+      await executeDevTask(taskId);
+      await loadStatus(taskId);
+      toast.success('Execution started');
+    } catch (error) {
+      toast.error(error.response?.data?.detail || 'Failed to execute task');
+    } finally {
+      setExecuting(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col h-full">
+      <div className="h-14 px-4 flex items-center border-b border-white/10">
+        <ListTodo className="w-5 h-5 text-blue-400 mr-2" />
+        <span className="font-semibold">Atom Tasks</span>
+      </div>
+      <div className="flex-1 p-4 md:p-6 overflow-auto pb-20 md:pb-6">
+        <div className="max-w-3xl mx-auto space-y-4">
+          <Textarea
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            placeholder="Describe the task..."
+            className="h-28 bg-secondary/50 border-white/10 rounded-lg"
+          />
+          <div className="flex gap-2">
+            <Button onClick={handleCreateTask} disabled={creating} className="btn-gradient">
+              {creating ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Plus className="w-4 h-4 mr-2" />}
+              Create Task
+            </Button>
+            <Button onClick={handleExecuteTask} disabled={executing || !taskId} variant="outline">
+              {executing ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Play className="w-4 h-4 mr-2" />}
+              Execute Task
+            </Button>
+          </div>
+
+          <div className="p-4 bg-secondary/30 border border-white/10 rounded-xl space-y-2">
+            <p className="text-sm"><span className="text-muted-foreground">Task ID:</span> {taskId || 'None'}</p>
+            <p className="text-sm"><span className="text-muted-foreground">Status:</span> {statusData?.status || 'Idle'}</p>
+            <p className="text-sm"><span className="text-muted-foreground">Steps:</span> {statusData?.completed_steps || 0}/{statusData?.total_steps || 0}</p>
+          </div>
+
+          <div className="p-4 bg-black/20 border border-white/10 rounded-xl">
+            <p className="text-xs text-muted-foreground mb-2">Live events</p>
+            <div className="space-y-2 max-h-64 overflow-auto">
+              {(statusData?.events || []).length === 0 ? (
+                <p className="text-sm text-muted-foreground">No events yet.</p>
+              ) : (
+                statusData.events.slice().reverse().map((event, idx) => (
+                  <div key={`${event.timestamp}-${idx}`} className="text-xs p-2 rounded bg-white/5 border border-white/5">
+                    <div className="font-medium">{event.type}</div>
+                    <div className="text-muted-foreground">{new Date(event.timestamp).toLocaleString()}</div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 // History Panel
 const HistoryPanel = ({ conversations, onSelect, onDelete, onRefresh }) => (
   <div className="flex flex-col h-full">
@@ -1709,6 +1828,7 @@ export default function WorkspacePage() {
                   ultraThinking={ultraThinking}
                 />
               )}
+              {activeTab === 'tasks' && <TaskPanel />}
               {activeTab === 'ide' && <IDEPanel />}
               {activeTab === 'video' && <VideoPanel />}
               {activeTab === 'image' && <ImagePanel />}

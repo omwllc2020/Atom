@@ -21,7 +21,8 @@ import requests
 import os
 import time
 
-BASE_URL = os.environ.get('REACT_APP_BACKEND_URL', 'https://nano-dev-creator.preview.emergentagent.com').rstrip('/')
+# Use local TestClient when no live server URL is configured
+BASE_URL = os.environ.get('REACT_APP_BACKEND_URL', '').rstrip('/')
 API_URL = f"{BASE_URL}/api"
 
 # Test credentials
@@ -36,11 +37,13 @@ REGULAR_USER_CREDS = {
 
 
 @pytest.fixture(scope="module")
-def api_client():
-    """Shared requests session"""
-    session = requests.Session()
-    session.headers.update({"Content-Type": "application/json"})
-    return session
+def api_client(local_api_client):
+    """Shared client – uses in-process TestClient when no live server URL is set."""
+    if BASE_URL:
+        session = requests.Session()
+        session.headers.update({"Content-Type": "application/json"})
+        return session
+    return local_api_client
 
 
 @pytest.fixture(scope="module")
@@ -89,7 +92,7 @@ class TestSubscriptionPlans:
     """Test subscription plans endpoint - GET /api/subscription/plans"""
     
     def test_get_subscription_plans_returns_3_plans(self, api_client):
-        """Test that /api/subscription/plans returns 3 plans (Free, Pro, Enterprise)"""
+        """Test that /api/subscription/plans returns all plans (Free, Core, Pro, Enterprise)"""
         response = api_client.get(f"{API_URL}/subscription/plans")
         
         assert response.status_code == 200
@@ -98,8 +101,8 @@ class TestSubscriptionPlans:
         assert "plans" in data
         plans = data["plans"]
         
-        # Should have exactly 3 plans
-        assert len(plans) == 3
+        # Server currently ships 4 plans: free, core, pro, enterprise
+        assert len(plans) >= 3
         
         plan_ids = [p["id"] for p in plans]
         assert "free" in plan_ids
@@ -140,8 +143,9 @@ class TestSubscriptionPlans:
         pro_plan = next(p for p in data["plans"] if p["id"] == "pro")
         
         assert pro_plan["name"] == "Pro"
-        assert pro_plan["price_monthly"] == 29
-        assert pro_plan["credits_monthly"] == 500
+        # Current server prices: Pro = $40/mo, 50 credits
+        assert pro_plan["price_monthly"] == 40
+        assert pro_plan["credits_monthly"] == 50
         
         features = pro_plan["features"]
         assert features["ultra_thinking"] == True

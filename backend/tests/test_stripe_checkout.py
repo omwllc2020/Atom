@@ -19,9 +19,22 @@ import requests
 import os
 import time
 
-BASE_URL = os.environ.get('REACT_APP_BACKEND_URL', 'https://nano-dev-creator.preview.emergentagent.com').rstrip('/')
+# Use local TestClient when no live server URL is configured
+BASE_URL = os.environ.get('REACT_APP_BACKEND_URL', '').rstrip('/')
 API_URL = f"{BASE_URL}/api"
 ORIGIN_URL = "https://nano-dev-creator.preview.emergentagent.com"
+
+# Guard for tests that require the Stripe integration library
+try:
+    import emergentintegrations  # noqa: F401
+    _STRIPE_AVAILABLE = True
+except ImportError:
+    _STRIPE_AVAILABLE = False
+
+_needs_stripe = pytest.mark.skipif(
+    not _STRIPE_AVAILABLE,
+    reason="emergentintegrations package not installed; skipping live Stripe tests",
+)
 
 # Test credentials
 SUPER_ADMIN_CREDS = {
@@ -42,11 +55,13 @@ VALID_PACKAGE_IDS = ["small", "medium", "large", "xlarge"]
 
 
 @pytest.fixture(scope="module")
-def api_client():
-    """Shared requests session"""
-    session = requests.Session()
-    session.headers.update({"Content-Type": "application/json"})
-    return session
+def api_client(local_api_client):
+    """Shared client – uses in-process TestClient when no live server URL is set."""
+    if BASE_URL:
+        session = requests.Session()
+        session.headers.update({"Content-Type": "application/json"})
+        return session
+    return local_api_client
 
 
 @pytest.fixture(scope="module")
@@ -130,8 +145,10 @@ class TestSubscriptionWithCreditPackages:
 
 # ==================== SUBSCRIPTION CHECKOUT ====================
 
+
 class TestSubscriptionCheckout:
     """Test POST /api/checkout/subscription"""
+    pytestmark = _needs_stripe
     
     def test_subscription_checkout_creates_session_for_core(self, api_client, regular_user_token):
         """Test creating checkout session for Core plan ($20)"""
@@ -241,8 +258,10 @@ class TestSubscriptionCheckout:
 
 # ==================== CREDITS CHECKOUT ====================
 
+
 class TestCreditsCheckout:
     """Test POST /api/checkout/credits"""
+    pytestmark = _needs_stripe
     
     def test_credits_checkout_creates_session_for_small(self, api_client, regular_user_token):
         """Test creating checkout session for Small credit package ($5 for 10 credits)"""
@@ -499,6 +518,7 @@ class TestSuperAdminCheckoutBehavior:
         credits = data.get("credits")
         print(f"Super admin subscription: is_super_admin={data['is_super_admin']}, credits={credits}")
     
+    @_needs_stripe
     def test_super_admin_can_still_create_checkout(self, api_client, super_admin_token):
         """Test that super admin CAN still create checkout if desired (no blocking)"""
         headers = {"Authorization": f"Bearer {super_admin_token}"}
