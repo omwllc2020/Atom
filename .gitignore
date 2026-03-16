@@ -1,6 +1,9 @@
 .env
 backend/.env
 .venv
+venv/
+frontend/venv/
+backend/venv/
 node_modules
 frontend/node_modules
 build
@@ -10,3 +13,17 @@ dist
 atom-project-backup.tar.gz
 project.zip
 node_modules
+
+# Python caches and test artifacts
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local ATOM runtime/worktree artifacts
+.atom_long_term/
+.atom_worktrees/
+backend/dev_workspace/.atom_long_term/
+
+# Local workspace/editor artifacts
+dev_workspace/
+.vscode/

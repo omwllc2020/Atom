@@ -65,11 +65,17 @@ class DevelopmentSession(BaseModel):
     updated_at: str = Field(default_factory=utc_now_iso)
     latest_plan: Optional[DevelopmentPlan] = None
     events: List[SessionEvent] = Field(default_factory=list)
+    # Worktree isolation metadata
+    worktree_enabled: bool = False
+    worktree_path: Optional[str] = None
+    worktree_branch: Optional[str] = None
+    worktree_status: Optional[str] = None  # 'active', 'committed', 'merged', 'abandoned'
 
 
 class CreateSessionRequest(BaseModel):
     title: Optional[str] = None
     user_id: Optional[str] = None
+    use_worktree: bool = False  # Enable isolated worktree execution
 
 
 class PlanRequest(BaseModel):
@@ -111,3 +117,52 @@ class DebugRequest(BaseModel):
     command: str
     stderr: str
     stdout: Optional[str] = ""
+
+
+MilestoneStatus = Literal["not_started", "in_progress", "blocked", "completed"]
+
+
+class ProjectTask(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    title: str
+    description: str
+    status: MilestoneStatus = "not_started"
+    depends_on: List[str] = Field(default_factory=list)
+
+
+class ProjectMilestone(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    epic_id: str
+    order: int
+    title: str
+    description: str
+    status: MilestoneStatus = "not_started"
+    depends_on: List[str] = Field(default_factory=list)
+    tasks: List[ProjectTask] = Field(default_factory=list)
+    session_id: Optional[str] = None
+    status_reason: Optional[str] = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class ProjectEpic(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    title: str
+    description: str
+    status: MilestoneStatus = "not_started"
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class ProjectRoadmap(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    goal: str
+    status: MilestoneStatus = "not_started"
+    epics: List[ProjectEpic] = Field(default_factory=list)
+    milestones: List[ProjectMilestone] = Field(default_factory=list)
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class ProjectPlanRequest(BaseModel):
+    goal: str

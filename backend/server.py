@@ -1,6 +1,7 @@
 from fastapi import FastAPI, APIRouter, HTTPException, Depends, BackgroundTasks, UploadFile, File, Form, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import FileResponse
+from contextlib import asynccontextmanager, suppress
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -35,6 +36,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.append(str(ROOT_DIR))
 
 from atom_platform.api import create_dev_router, create_legacy_task_router, _get_orchestrator
+from atom_platform.enhanced_api import create_enhanced_dev_router
 
 load_dotenv(ROOT_DIR / '.env')
 
@@ -44,7 +46,7 @@ client = AsyncIOMotorClient(mongo_url)
 db = client[os.getenv("DB_NAME", "atom")]
 
 # JWT settings
-JWT_SECRET = os.environ.get('JWT_SECRET', 'fallback_secret')
+JWT_SECRET = os.environ.get('JWT_SECRET', 'fallback_secret_for_dev_only_please_override')
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRATION_HOURS = 24
 
@@ -312,6 +314,7 @@ CREDIT_COSTS = {
 TASK_QUEUE: list[str] = []
 # track workers and what they're doing
 WORKER_STATE: dict = {"workers": {}}
+WORKER_TASKS: list[asyncio.Task] = []
 
 async def _worker_loop(name: str, orchestrator):
     """Continuously pull session IDs from TASK_QUEUE and execute them."""
@@ -352,18 +355,37 @@ def get_workers_status():
     return {w: dict(info) for w, info in WORKER_STATE["workers"].items()}
 
 
-def _start_workers(app):
-    # ensure orchestrator available and start at least one worker
+def _start_workers():
+    # ensure orchestrator available and start at least one worker once per app lifespan
+    if WORKER_TASKS:
+        return
     orchestrator = _get_orchestrator(DEV_WORKSPACE_DIR)
-    asyncio.create_task(_worker_loop("primary", orchestrator))
+    WORKER_TASKS.append(asyncio.create_task(_worker_loop("primary", orchestrator), name="atom-primary-worker"))
+
+
+async def _stop_workers():
+    tasks = list(WORKER_TASKS)
+    WORKER_TASKS.clear()
+    for task in tasks:
+        task.cancel()
+    for task in tasks:
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    _start_workers()
+    await PLUGIN_MANAGER.run_hook("on_startup", {"app": app, "router": api_router})
+    try:
+        yield
+    finally:
+        await PLUGIN_MANAGER.run_hook("on_shutdown", {"app": app, "router": api_router})
+        await _stop_workers()
+        client.close()
 
 # Create the main app
-app = FastAPI(title="ATOM AI Platform", version="2.0.0")
-
-# register startup event (worker kickoff)
-@app.on_event("startup")
-async def startup_event():
-    _start_workers(app)
+app = FastAPI(title="ATOM AI Platform", version="2.0.0", lifespan=lifespan)
 api_router = APIRouter(prefix="/api")
 security = HTTPBearer()
 
@@ -918,11 +940,11 @@ async def update_user_preferences(
     await db.users.update_one(
         {"id": current_user["id"]},
         {"$set": {
-            "preferences": preferences.dict(),
+            "preferences": preferences.model_dump(),
             "updated_at": datetime.now(timezone.utc).isoformat()
         }}
     )
-    return {"status": "updated", "preferences": preferences.dict()}
+    return {"status": "updated", "preferences": preferences.model_dump()}
 
 # ==================== SUBSCRIPTION MANAGEMENT ====================
 
@@ -973,13 +995,14 @@ async def create_subscription_checkout(
     current_user: dict = Depends(get_current_user)
 ):
     """Create Stripe checkout session for subscription"""
-    from emergentintegrations.payments.stripe.checkout import StripeCheckout, CheckoutSessionRequest
-    
+    # Validate inputs BEFORE importing Stripe so 400 errors are always returned
     if not checkout_request.plan_id or checkout_request.plan_id not in SUBSCRIPTION_PLANS:
         raise HTTPException(status_code=400, detail="Invalid plan")
-    
+
     if checkout_request.plan_id == "free":
         raise HTTPException(status_code=400, detail="Cannot checkout free plan")
+
+    from emergentintegrations.payments.stripe.checkout import StripeCheckout, CheckoutSessionRequest
     
     plan = SUBSCRIPTION_PLANS[checkout_request.plan_id]
     amount = plan["price_monthly"]
@@ -1033,10 +1056,11 @@ async def create_credits_checkout(
     current_user: dict = Depends(get_current_user)
 ):
     """Create Stripe checkout session for credit top-up"""
-    from emergentintegrations.payments.stripe.checkout import StripeCheckout, CheckoutSessionRequest
-    
+    # Validate inputs BEFORE importing Stripe so 400 errors are always returned
     if not checkout_request.package_id or checkout_request.package_id not in CREDIT_PACKAGES:
         raise HTTPException(status_code=400, detail="Invalid credit package")
+
+    from emergentintegrations.payments.stripe.checkout import StripeCheckout, CheckoutSessionRequest
     
     package = CREDIT_PACKAGES[checkout_request.package_id]
     amount = package["price"]
@@ -1092,17 +1116,15 @@ async def get_checkout_status(
     current_user: dict = Depends(get_current_user)
 ):
     """Check payment status and update user credits/subscription"""
-    from emergentintegrations.payments.stripe.checkout import StripeCheckout
-    
-    # Check if already processed
+    # Check if already processed BEFORE importing Stripe so 404 errors always return correctly
     transaction = await db.payment_transactions.find_one(
         {"session_id": session_id},
         {"_id": 0}
     )
-    
+
     if not transaction:
         raise HTTPException(status_code=404, detail="Transaction not found")
-    
+
     # If already completed, return cached status
     if transaction.get("payment_status") == "paid":
         return {
@@ -1110,7 +1132,8 @@ async def get_checkout_status(
             "payment_status": "paid",
             "message": "Payment already processed"
         }
-    
+
+    from emergentintegrations.payments.stripe.checkout import StripeCheckout
     # Initialize Stripe and check status
     host_url = str(request.base_url).rstrip('/')
     webhook_url = f"{host_url}/api/webhook/stripe"
@@ -2547,6 +2570,7 @@ PLUGIN_MANAGER.load_plugins(router=api_router)
 app.include_router(api_router)
 app.include_router(create_dev_router(workspace_root=DEV_WORKSPACE_DIR))
 app.include_router(create_legacy_task_router(workspace_root=DEV_WORKSPACE_DIR))
+app.include_router(create_enhanced_dev_router(workspace_root=DEV_WORKSPACE_DIR, use_worktrees=True))
 
 app.add_middleware(
     CORSMiddleware,
@@ -2556,14 +2580,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-@app.on_event("startup")
-async def startup_event():
-    await PLUGIN_MANAGER.run_hook("on_startup", {"app": app, "router": api_router})
-
-@app.on_event("shutdown")
-async def shutdown_db_client():
-    await PLUGIN_MANAGER.run_hook("on_shutdown", {"app": app, "router": api_router})
-    client.close()
 @app.get("/")
 def root():
     return {"status": "ok", "message": "Atom backend is running"}
